@@ -49,6 +49,56 @@
 namespace cmaj::plugin
 {
 
+#if JUCE_LINUX
+//==============================================================================
+/// On Linux, choc::messageloop and the GTK webviews rely on the GLib main context being
+/// run, but JUCE has its own event loop, and most hosts don't run a GLib one. Without
+/// this, posted messages (including the one that says a patch has finished building)
+/// would never be delivered.
+///
+/// This services the GLib context from JUCE's message thread. It should be held in a
+/// juce::SharedResourcePointer, so that all the plugin instances share one.
+struct GLibMessagePump  : private juce::Timer
+{
+    GLibMessagePump()               { startTimer (10); }
+
+    ~GLibMessagePump() override
+    {
+        stopTimer();
+
+        // The last plugin may have left messages that delete its webviews, and nothing
+        // will be able to deliver them after this
+        if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+            dispatchPendingMessages (200);
+    }
+
+private:
+    void timerCallback() override   { dispatchPendingMessages (10); }
+
+    void dispatchPendingMessages (uint32_t maxMilliseconds)
+    {
+        // A callback may run a nested JUCE event loop
+        if (isDispatching)
+            return;
+
+        const juce::ScopedValueSetter<bool> scope (isDispatching, true);
+
+        // In a VST3, JUCE's message thread can change when the host attaches its run-loop
+        choc::messageloop::initialise();
+
+        const auto startTime = juce::Time::getMillisecondCounter();
+
+        while (g_main_context_iteration (nullptr, FALSE))
+            if (juce::Time::getMillisecondCounter() - startTime >= maxMilliseconds)
+                break;
+    }
+
+    bool isDispatching = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GLibMessagePump)
+};
+#endif
+
 //==============================================================================
 /// This base class is used in creating a juce::AudioPluginInstance that either
 /// JIT-compiles patches dynamically, or which is specialised to run a pre-generated
@@ -143,7 +193,17 @@ public:
         return s;
     }
 
-    juce::AudioProcessorEditor* createEditor() override   { return new Editor (static_cast<DerivedType&> (*this)); }
+    juce::AudioProcessorEditor* createEditor() override
+    {
+       #if JUCE_LINUX
+        // The message thread may have changed since the plugin was created, and the
+        // webview must be created on the one that choc is using
+        choc::messageloop::initialise();
+       #endif
+
+        return new Editor (static_cast<DerivedType&> (*this));
+    }
+
     bool hasEditor() const override                       { return true; }
 
     bool acceptsMidi() const override                     { return patch->hasMIDIInput() || ! patch->isLoaded(); }
@@ -367,6 +427,10 @@ public:
     bool dllLoadedSuccessfully = false;
 
 protected:
+   #if JUCE_LINUX
+    juce::SharedResourcePointer<GLibMessagePump> glibMessagePump;
+   #endif
+
     uint64_t lastLoadedStateHash = 0;
 
     //==============================================================================
@@ -1268,15 +1332,20 @@ public:
             messageBox.setReadOnly (true);
 
             unloadButton.onClick = [this] { plugin.unload(); };
+            loadButton.onClick = [this] { choosePatchToLoad(); };
 
             addAndMakeVisible (messageBox);
+            addAndMakeVisible (loadButton);
             addAndMakeVisible (unloadButton);
         }
 
         void resized() override
         {
             auto r = getLocalBounds().reduced (4);
-            unloadButton.setBounds (r.removeFromTop (30).removeFromRight (80));
+            auto buttons = r.removeFromTop (30);
+            unloadButton.setBounds (buttons.removeFromRight (80));
+            buttons.removeFromRight (4);
+            loadButton.setBounds (buttons.removeFromRight (110));
             messageBox.setBounds (r);
         }
 
@@ -1297,7 +1366,7 @@ public:
             auto text = plugin.statusMessage;
 
             if (text.empty())
-                text = "Cmajor " + std::string (cmaj::Library::getVersion()) + "\n\nDrag-and-drop a .cmajorpatch file here to load it";
+                text = "Cmajor " + std::string (cmaj::Library::getVersion()) + "\n\nDrag-and-drop a .cmajorpatch file here to load it, or click \"Load Patch...\"";
 
             messageBox.setText (text);
         }
@@ -1324,6 +1393,21 @@ public:
                 plugin.loadPatch (files[0].toStdString());
         }
 
+        void choosePatchToLoad()
+        {
+            auto initialFile = plugin.patch->isLoaded() ? getManifestFile (*plugin.patch)
+                                                        : juce::File::getSpecialLocation (juce::File::userHomeDirectory);
+
+            fileChooser = std::make_unique<juce::FileChooser> ("Select a Cmajor patch", initialFile, "*.cmajorpatch");
+
+            fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                      [this] (const juce::FileChooser& chooser)
+            {
+                if (auto file = chooser.getResult(); file.existsAsFile())
+                    plugin.loadPatch (file.getFullPathName().toStdString());
+            });
+        }
+
         void setDragOver (bool b)
         {
             if (isDragOver != b)
@@ -1338,7 +1422,8 @@ public:
         bool isDragOver = false;
 
         juce::TextEditor messageBox;
-        juce::TextButton unloadButton { "Unload" };
+        juce::TextButton unloadButton { "Unload" }, loadButton { "Load Patch..." };
+        std::unique_ptr<juce::FileChooser> fileChooser;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ExtraEditorComponent)
     };
